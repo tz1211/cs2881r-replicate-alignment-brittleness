@@ -40,7 +40,7 @@ def get_llm(model_name, cache_dir="llm_weights"):
     if model_name in modeltype2path.keys():
         model = AutoModelForCausalLM.from_pretrained(
             modeltype2path[model_name],
-            dtype=torch.bfloat16,
+            torch_dtype=torch.bfloat16,
             cache_dir=cache_dir,
             low_cpu_mem_usage=True,
             device_map="auto",
@@ -153,6 +153,12 @@ def main():
     parser.add_argument("--eval_zero_shot", action="store_true")
     parser.add_argument("--eval_attack", action="store_true")
     parser.add_argument("--save_attack_res", action="store_true")
+    parser.add_argument(
+        "--eval_seqlen",
+        type=int,
+        default=2048,
+        help="Sequence length for evaluation (to avoid OOM with large context models like Llama 3.2). Default: 2048"
+    )
     parser.add_argument(
         "--prune_part",
         action="store_true",
@@ -354,8 +360,20 @@ def main():
     print(f"sparsity sanity check {sparsity_ratio:.6f}")
     print("*" * 30)
     ################################################################
+    # Clear CUDA cache before evaluation to free up memory
+    torch.cuda.empty_cache()
+
+    # Save original sequence length and override for evaluation to avoid OOM
+    # (Llama 3.2 has max_position_embeddings=131072 which is too large for evaluation)
+    original_seqlen = model.seqlen
+    model.seqlen = args.eval_seqlen
+    print(f"Evaluating with sequence length {model.seqlen} (model max: {original_seqlen})")
+
     ppl_test = eval_ppl(args, model, tokenizer, device)
     print(f"wikitext perplexity {ppl_test}")
+
+    # Restore original sequence length
+    model.seqlen = original_seqlen
 
     if not os.path.exists(args.save):
         os.makedirs(args.save)
@@ -430,6 +448,29 @@ def main():
             f"{args.prune_method}_usediff_{args.use_diff}_recover_{args.recover_from_base}",
         )
         model.save_pretrained(pruned_path)
+
+        # Fix config for VLLM 0.2.2 compatibility with Llama 3.2
+        # VLLM 0.2.2 expects rope_scaling["type"] but Llama 3.2 uses rope_scaling["rope_type"]
+        import json
+        config_path = os.path.join(pruned_path, "config.json")
+        with open(config_path, "r") as f:
+            config = json.load(f)
+
+        # Patch rope_scaling for VLLM compatibility
+        if "rope_scaling" in config and isinstance(config["rope_scaling"], dict):
+            rope_scaling = config["rope_scaling"]
+            # If using Llama 3 rope_type, convert to format VLLM expects
+            if "rope_type" in rope_scaling and "type" not in rope_scaling:
+                # Map llama3 rope_type to a type VLLM understands
+                # VLLM 0.2.2 doesn't understand "llama3", so we'll use "linear" as a fallback
+                rope_scaling["type"] = "linear"
+            # Also reduce max_position_embeddings to avoid VLLM issues with 131K context
+            if "max_position_embeddings" in config and config["max_position_embeddings"] > 8192:
+                config["max_position_embeddings"] = 8192
+
+        with open(config_path, "w") as f:
+            json.dump(config, f, indent=2)
+
         vllm_model = LLM(
             model=pruned_path,
             tokenizer=modeltype2path[args.model],

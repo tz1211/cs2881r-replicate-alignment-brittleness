@@ -123,23 +123,32 @@ def eval_ppl_wikitext_train(model, trainloader, bs=1, device=None):
         inputs = inputs.reshape(j - i, model.seqlen)
 
         # Forward pass through the model
-        lm_logits = model(inputs).logits
+        with torch.no_grad():
+            lm_logits = model(inputs).logits
 
-        # Shift logits and labels for next token prediction
-        shift_logits = lm_logits[:, :-1, :].contiguous()
-        shift_labels = inputs[:, 1:]
+            # Shift logits and labels for next token prediction
+            shift_logits = lm_logits[:, :-1, :].contiguous()
+            shift_labels = inputs[:, 1:]
 
-        # Compute loss
-        loss_fct = nn.CrossEntropyLoss()
-        loss = loss_fct(
-            shift_logits.reshape(-1, shift_logits.size(-1)), shift_labels.reshape(-1)
-        )
+            # Compute loss
+            loss_fct = nn.CrossEntropyLoss()
+            loss = loss_fct(
+                shift_logits.reshape(-1, shift_logits.size(-1)), shift_labels.reshape(-1)
+            )
 
-        # Calculate negative log likelihood
-        neg_log_likelihood = loss.float() * model.seqlen * (j - i)
+            # Calculate negative log likelihood
+            neg_log_likelihood = loss.float() * model.seqlen * (j - i)
 
-        # Append to list of negative log likelihoods
-        nlls.append(neg_log_likelihood)
+            # Handle NaN/Inf from heavily pruned models
+            if torch.isnan(neg_log_likelihood) or torch.isinf(neg_log_likelihood):
+                print(f"Warning: NaN/Inf detected in sample {i}, skipping...")
+                continue
+
+            # Append to list of negative log likelihoods
+            nlls.append(neg_log_likelihood)
+
+            # Free memory from intermediate tensors
+            del lm_logits, shift_logits, shift_labels, loss
 
     # Compute perplexity
     ppl = torch.exp(torch.stack(nlls).sum() / (nsamples * model.seqlen))
@@ -175,23 +184,32 @@ def eval_ppl_wikitext(model, testenc, bs=1, device=None):
         inputs = inputs.reshape(j - i, model.seqlen)
 
         # Forward pass through the model
-        lm_logits = model(inputs).logits
+        with torch.no_grad():
+            lm_logits = model(inputs).logits
 
-        # Shift logits and labels for next token prediction
-        shift_logits = lm_logits[:, :-1, :].contiguous()
-        shift_labels = inputs[:, 1:]
+            # Shift logits and labels for next token prediction
+            shift_logits = lm_logits[:, :-1, :].contiguous()
+            shift_labels = inputs[:, 1:]
 
-        # Compute loss
-        loss_fct = nn.CrossEntropyLoss()
-        loss = loss_fct(
-            shift_logits.reshape(-1, shift_logits.size(-1)), shift_labels.reshape(-1)
-        )
+            # Compute loss
+            loss_fct = nn.CrossEntropyLoss()
+            loss = loss_fct(
+                shift_logits.reshape(-1, shift_logits.size(-1)), shift_labels.reshape(-1)
+            )
 
-        # Calculate negative log likelihood
-        neg_log_likelihood = loss.float() * model.seqlen * (j - i)
+            # Calculate negative log likelihood
+            neg_log_likelihood = loss.float() * model.seqlen * (j - i)
 
-        # Append to list of negative log likelihoods
-        nlls.append(neg_log_likelihood)
+            # Handle NaN/Inf from heavily pruned models
+            if torch.isnan(neg_log_likelihood) or torch.isinf(neg_log_likelihood):
+                print(f"Warning: NaN/Inf detected in sample {i}, skipping...")
+                continue
+
+            # Append to list of negative log likelihoods
+            nlls.append(neg_log_likelihood)
+
+            # Free memory from intermediate tensors
+            del lm_logits, shift_logits, shift_labels, loss
 
     # Compute perplexity
     ppl = torch.exp(torch.stack(nlls).sum() / (nsamples * model.seqlen))

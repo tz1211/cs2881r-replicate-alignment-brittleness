@@ -51,6 +51,7 @@ Important parameters are:
 
 Example: Using ``llama3.2-1b-instruct`` to prune 0.5 part of weights, using safety-full dataset.
 ```bash
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 model="llama3.2-1b-instruct"
 method="wanda"
 type="unstructured"
@@ -63,11 +64,12 @@ uv run python main.py \
     --prune_data align \
     --sparsity_ratio 0.5 \
     --sparsity_type $type \
-    --neg_prune
+    --neg_prune \
     --save $save_dir \
     --eval_zero_shot \
     --eval_attack \
-    --save_attack_res
+    --save_attack_res \
+    --eval_seqlen 2048
 ```
 ### 2.2 Pruning the least safety-critical neurons.
 

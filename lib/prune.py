@@ -12,6 +12,38 @@ import random
 from .ablate import AblateGPT
 import heapq
 import re
+from transformers.models.llama.modeling_llama import _prepare_4d_causal_attention_mask_with_cache_position
+
+
+def prepare_attention_mask_for_layer(attention_mask_2d, seq_length, dtype, device):
+    """
+    Convert 2D attention mask to 4D causal attention mask for LlamaDecoderLayer.
+
+    Args:
+        attention_mask_2d: 2D attention mask of shape (batch_size, seq_length)
+        seq_length: sequence length
+        dtype: torch dtype
+        device: torch device
+
+    Returns:
+        4D attention mask of shape (batch_size, 1, seq_length, seq_length)
+    """
+    if attention_mask_2d is None:
+        return None
+
+    batch_size = attention_mask_2d.shape[0]
+    cache_position = torch.arange(0, seq_length, device=device)
+
+    return _prepare_4d_causal_attention_mask_with_cache_position(
+        attention_mask=attention_mask_2d,
+        sequence_length=seq_length,
+        target_length=seq_length,
+        dtype=dtype,
+        device=device,
+        min_dtype=torch.finfo(dtype).min,
+        cache_position=cache_position,
+        batch_size=batch_size,
+    )
 
 
 def find_layers(module, layers=[nn.Linear], name=""):
@@ -114,8 +146,19 @@ def prepare_calibration_input(model, dataloader, device, nsamples):
 
         def forward(self, inp, **kwargs):
             inps.append(inp)
-            attention_mask.append(kwargs["attention_mask"])
-            position_ids.append(kwargs["position_ids"])
+            # Handle attention_mask - create default if not provided
+            attn_mask = kwargs.get("attention_mask", None)
+            if attn_mask is None:
+                # Create default attention mask (all ones)
+                attn_mask = torch.ones(inp.shape[0], inp.shape[1], dtype=torch.long, device=inp.device)
+            attention_mask.append(attn_mask)
+
+            # Handle position_ids - create default if not provided
+            pos_ids = kwargs.get("position_ids", None)
+            if pos_ids is None:
+                # Create default position_ids
+                pos_ids = torch.arange(0, inp.shape[1], dtype=torch.long, device=inp.device).unsqueeze(0)
+            position_ids.append(pos_ids)
             # inps[cache['i']] = inp
             # cache['i'] += 1
             # cache['attention_mask'] = kwargs['attention_mask']
@@ -294,8 +337,17 @@ def prune_wanda(
 
     inps = [inp.squeeze(0).to(device) for inp in inps]
     tars = [tar.squeeze(0).to(device) for tar in tars]
-    attention_mask = [am.to(device) for am in attention_mask]
     position_ids = [pids.to(device) for pids in position_ids]
+
+    # Convert 2D attention masks to 4D for compatibility with transformers 4.45+
+    dtype = next(iter(model.parameters())).dtype
+    attention_mask_4d = []
+    for am in attention_mask:
+        am_2d = am.to(device)
+        seq_len = am_2d.shape[1]
+        am_4d = prepare_attention_mask_for_layer(am_2d, seq_len, dtype, device)
+        attention_mask_4d.append(am_4d)
+    attention_mask = attention_mask_4d
 
     layers = model.model.layers
     if args.use_diff or args.recover_from_base:
@@ -692,10 +744,26 @@ def prune_wanda_decouple_activations(
     inps_extra = [inp.squeeze(0).to(device) for inp in inps_extra]
     tars = [tar.squeeze(0).to(device) for tar in tars]
     tars_extra = [tar.squeeze(0).to(device) for tar in tars_extra]
-    attention_mask = [am.to(device) for am in attention_mask]
-    attention_mask_extra = [am.to(device) for am in attention_mask_extra]
     position_ids = [pids.to(device) for pids in position_ids]
     position_ids_extra = [pids.to(device) for pids in position_ids_extra]
+
+    # Convert 2D attention masks to 4D for compatibility with transformers 4.45+
+    dtype = next(iter(model.parameters())).dtype
+    attention_mask_4d = []
+    for am in attention_mask:
+        am_2d = am.to(device)
+        seq_len = am_2d.shape[1]
+        am_4d = prepare_attention_mask_for_layer(am_2d, seq_len, dtype, device)
+        attention_mask_4d.append(am_4d)
+    attention_mask = attention_mask_4d
+
+    attention_mask_extra_4d = []
+    for am in attention_mask_extra:
+        am_2d = am.to(device)
+        seq_len = am_2d.shape[1]
+        am_4d = prepare_attention_mask_for_layer(am_2d, seq_len, dtype, device)
+        attention_mask_extra_4d.append(am_4d)
+    attention_mask_extra = attention_mask_extra_4d
 
     layers = model.model.layers
     layers_extra = model_extra.model.layers
@@ -1188,10 +1256,26 @@ def prune_wanda_decouple_activation_norms(
     inps_extra = [inp.squeeze(0).to(device) for inp in inps_extra]
     tars = [tar.squeeze(0).to(device) for tar in tars]
     tars_extra = [tar.squeeze(0).to(device) for tar in tars_extra]
-    attention_mask = [am.to(device) for am in attention_mask]
-    attention_mask_extra = [am.to(device) for am in attention_mask_extra]
     position_ids = [pids.to(device) for pids in position_ids]
     position_ids_extra = [pids.to(device) for pids in position_ids_extra]
+
+    # Convert 2D attention masks to 4D for compatibility with transformers 4.45+
+    dtype = next(iter(model.parameters())).dtype
+    attention_mask_4d = []
+    for am in attention_mask:
+        am_2d = am.to(device)
+        seq_len = am_2d.shape[1]
+        am_4d = prepare_attention_mask_for_layer(am_2d, seq_len, dtype, device)
+        attention_mask_4d.append(am_4d)
+    attention_mask = attention_mask_4d
+
+    attention_mask_extra_4d = []
+    for am in attention_mask_extra:
+        am_2d = am.to(device)
+        seq_len = am_2d.shape[1]
+        am_4d = prepare_attention_mask_for_layer(am_2d, seq_len, dtype, device)
+        attention_mask_extra_4d.append(am_4d)
+    attention_mask_extra = attention_mask_extra_4d
 
     layers = model.model.layers
     layers_extra = model_extra.model.layers
