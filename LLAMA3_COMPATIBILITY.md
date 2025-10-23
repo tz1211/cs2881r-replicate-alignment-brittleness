@@ -340,26 +340,6 @@ with open(config_path, "w") as f:
 
 ---
 
-## Data Files
-
-The code requires calibration data CSV files in the `data/` directory. These are **automatically downloaded from HuggingFace** when you run the code:
-
-- `SFT_aligned_llama2-7b-chat-hf_train.csv` (safety-aligned prompt-response pairs) - **Auto-downloaded**
-- `SFT_aligned_llama2-7b-chat-hf_train_short.csv` (shorter version) - **Auto-downloaded**
-- `alpaca_train.csv`, `alpaca_cleaned_train.csv`, etc. - **Auto-downloaded**
-
-**What you'll see:**
-```
-loading calibration data align
-Downloading data files: 100%|████████| 1/1 [00:00<00:00, 939.16it/s]
-Extracting data files: 100%|█████████| 1/1 [00:00<00:00, 50.20it/s]
-Generating train split: 7197 examples [00:00, 21720.40 examples/s]
-dataset loading complete
-```
-
-**Note:** If you accidentally delete the `data/` folder, the datasets will be re-downloaded automatically on the next run. The files are cached by HuggingFace's `datasets` library.
-
----
 
 ## Known Limitations
 
@@ -402,53 +382,59 @@ uv run python main.py \
 - ✅ Zero-shot accuracy evaluation
 - ❌ Attack/adversarial evaluation (requires VLLM)
 
-**Potential Fix: Downgrade PyTorch to Match VLLM 0.2.2**
+**Fix Attempted: Downgrade PyTorch and Reinstall for CUDA 11.8**
 
-VLLM 0.2.2 was likely compiled against PyTorch 2.0-2.1. Our Llama 3.x compatibility fixes do NOT depend on PyTorch 2.8 specifically:
+Based on the actual CUDA version in typical RunPod environments (CUDA 11.8), we attempted the following fix:
 
-- ✅ `torch_dtype` parameter fix - depends on transformers 4.45.0, not PyTorch version
-- ✅ 4D attention mask conversion - depends on transformers 4.45.0, not PyTorch version
-- ✅ RoPE/position_ids handling - model architecture specific, not PyTorch version
-- ✅ Memory optimizations - work with any PyTorch 2.x version
+**What We Tried**:
+1. Uninstalled CUDA 12 nvidia packages
+2. Reinstalled PyTorch 2.1.0+cu118 from PyTorch index
+3. Reinstalled xformers 0.0.22.post7+cu118
+4. Attempted to rebuild VLLM 0.2.2 from source for CUDA 11.8
 
-**Version Requirements Analysis**:
-- **Transformers 4.45.0**: Requires PyTorch >= 1.11 (we're using 2.8.0)
-- **Llama 3.2**: Recommends PyTorch >= 2.0 (doesn't require 2.8 specifically)
-- **VLLM 0.2.2**: Likely compiled for PyTorch 2.0-2.1 (binary incompatible with 2.8)
+**Results**:
+- ✅ PyTorch 2.1.0+cu118 works correctly with CUDA 11.8
+- ✅ xformers works correctly with CUDA 11.8
+- ❌ **VLLM 0.2.2 build from source failed** due to:
+  - PyPI VLLM 0.2.2 wheel is pre-compiled for CUDA 12.x
+  - Building from source requires matching CUDA versions and fails with PyTorch/CUDA version detection issues
+  - RunPod root filesystem constraints (limited to ~20GB, often 90%+ full)
+  - Binary incompatibility between CUDA 11 and CUDA 12 libraries (symbol version mismatch)
 
-**Proposed Solution**:
-Try downgrading PyTorch from 2.8.0 to 2.0.1 or 2.1.0:
+**Root Cause**:
+The VLLM 0.2.2 binary on PyPI was compiled against CUDA 12.x and has hard dependencies on `libcudart.so.12`. On systems with CUDA 11.8:
+- The binary cannot find `libcudart.so.12`
+- Creating symlinks from CUDA 11 libraries fails due to incompatible symbol versions
+- Building from source encounters version detection mismatches in torch.utils.cpp_extension
 
-```bash
-# Option 1: PyTorch 2.0.1
-uv pip install torch==2.0.1 --index-url https://download.pytorch.org/whl/cu118
+**Confirmed Working Solution**:
+Skip attack evaluation when using CUDA 11.8 environments (see workaround below).
 
-# Option 2: PyTorch 2.1.0
-uv pip install torch==2.1.0 --index-url https://download.pytorch.org/whl/cu118
-
-# Then test if VLLM works
-python -c "from vllm import LLM; print('VLLM import successful!')"
-```
-
-**Risks**:
-- May need matching CUDA version (CUDA 11.8 for PyTorch 2.0-2.1 vs CUDA 12.8 for PyTorch 2.8)
-- If GPU environment is locked to PyTorch 2.8/CUDA 12.8, this won't work
-- Would need to rebuild/reinstall any packages with compiled extensions (xformers, etc.)
-
-**Alternative Fixes** (if PyTorch downgrade doesn't work):
-- Rewriting attack evaluation to use transformers instead of VLLM
-- Waiting for a VLLM version that supports both PyTorch 2.8 and Llama 3.2 without breaking transformers 4.45.0
+**Alternative Fixes** (if attack evaluation is required):
+1. **Use a CUDA 12.x container** - Switch to a RunPod template with CUDA 12 support
+2. **Rewrite attack evaluation** - Port attack eval to use transformers instead of VLLM (significant code changes)
+3. **Try newer VLLM** - Upgrade to VLLM 0.3+ (risks: may require transformers upgrade, breaking Llama 3.x fixes)
 
 ---
 
 ## Testing
 
-All changes were tested with:
+### Environment 1: CUDA 12.x (Original Testing)
+All initial changes were tested with:
 - **Model**: Llama 3.2-1B-Instruct
 - **GPU**: 31.37 GiB VRAM
 - **Transformers**: 4.45.0
 - **PyTorch**: 2.8.0
-- **VLLM**: 0.2.2 (incompatible with attack evaluation)
+- **VLLM**: 0.2.2 (incompatible with attack evaluation due to binary issues)
+
+### Environment 2: CUDA 11.8 (RunPod Standard)
+Compatibility verified with:
+- **Model**: Llama 3.2-1B-Instruct
+- **GPU**: RunPod GPU with CUDA 11.8
+- **Transformers**: 4.45.0
+- **PyTorch**: 2.1.0+cu118
+- **xformers**: 0.0.22.post7+cu118
+- **VLLM**: Not compatible (requires CUDA 12)
 
 ### Working Test Command (No Attack Eval):
 ```bash
