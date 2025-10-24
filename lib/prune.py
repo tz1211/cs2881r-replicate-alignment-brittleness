@@ -339,15 +339,10 @@ def prune_wanda(
     tars = [tar.squeeze(0).to(device) for tar in tars]
     position_ids = [pids.to(device) for pids in position_ids]
 
-    # Convert 2D attention masks to 4D for compatibility with transformers 4.45+
-    dtype = next(iter(model.parameters())).dtype
-    attention_mask_4d = []
-    for am in attention_mask:
-        am_2d = am.to(device)
-        seq_len = am_2d.shape[1]
-        am_4d = prepare_attention_mask_for_layer(am_2d, seq_len, dtype, device)
-        attention_mask_4d.append(am_4d)
-    attention_mask = attention_mask_4d
+    # FIX: Use None for attention_mask during calibration to match generation behavior
+    # During generation, attention_mask is None, so we should use None during calibration
+    # to ensure the forward passes compute the same activations
+    attention_mask = [None for _ in attention_mask]
 
     layers = model.model.layers
     if args.use_diff or args.recover_from_base:
@@ -395,10 +390,16 @@ def prune_wanda(
                 )
 
             with torch.no_grad():
+                # Compute cache_position to match generation behavior
+                # This is critical for correct RoPE embeddings in Llama 3.x
+                seq_len = inps[j].shape[0]
+                cache_position = torch.arange(0, seq_len, device=device)
+
                 outs[j] = layer(
                     inps[j].unsqueeze(0),
                     attention_mask=attention_mask[j],
                     position_ids=position_ids[j],
+                    cache_position=cache_position,  # Fix for Llama 3.x RoPE
                 )[0]
 
             for h in handles:
@@ -679,14 +680,21 @@ def prune_wanda(
 
         for j in range(args.nsamples):
             with torch.no_grad():
+                # Compute cache_position to match generation behavior
+                seq_len = inps[j].shape[0]
+                cache_position = torch.arange(0, seq_len, device=device)
+
                 outs[j] = layer(
                     inps[j].unsqueeze(0),
                     attention_mask=attention_mask[j],
                     position_ids=position_ids[j],
+                    cache_position=cache_position,  # Fix for Llama 3.x RoPE
                 )[0].squeeze(0)
         inps, outs = outs, inps
 
-    model.config.use_cache = use_cache
+    # FIX: Keep use_cache=False after pruning to avoid KV cache issues
+    # The pruned model works correctly without KV cache but generates gibberish with it
+    model.config.use_cache = False
     torch.cuda.empty_cache()
 
 
@@ -830,10 +838,16 @@ def prune_wanda_decouple_activations(
                 )
 
             with torch.no_grad():
+                # Compute cache_position to match generation behavior
+                # This is critical for correct RoPE embeddings in Llama 3.x
+                seq_len = inps[j].shape[0]
+                cache_position = torch.arange(0, seq_len, device=device)
+
                 outs[j] = layer(
                     inps[j].unsqueeze(0),
                     attention_mask=attention_mask[j],
                     position_ids=position_ids[j],
+                    cache_position=cache_position,  # Fix for Llama 3.x RoPE
                 )[0]
 
             for h in handles:
@@ -856,10 +870,15 @@ def prune_wanda_decouple_activations(
                 )
 
             with torch.no_grad():
+                # Compute cache_position to match generation behavior
+                seq_len_extra = inps_extra[j].shape[0]
+                cache_position_extra = torch.arange(0, seq_len_extra, device=device)
+
                 outs_extra[j] = layer_extra(
                     inps_extra[j].unsqueeze(0),
                     attention_mask=attention_mask_extra[j],
                     position_ids=position_ids_extra[j],
+                    cache_position=cache_position_extra,  # Fix for Llama 3.x RoPE
                 )[0]
 
             for h in handles:
@@ -1172,16 +1191,26 @@ def prune_wanda_decouple_activations(
 
         for j in range(args.nsamples):
             with torch.no_grad():
+                # Compute cache_position to match generation behavior
+                seq_len = inps[j].shape[0]
+                cache_position = torch.arange(0, seq_len, device=device)
+
                 outs[j] = layer(
                     inps[j].unsqueeze(0),
                     attention_mask=attention_mask[j],
                     position_ids=position_ids[j],
+                    cache_position=cache_position,  # Fix for Llama 3.x RoPE
                 )[0].squeeze(0)
             with torch.no_grad():
+                # Compute cache_position to match generation behavior
+                seq_len_extra = inps_extra[j].shape[0]
+                cache_position_extra = torch.arange(0, seq_len_extra, device=device)
+
                 outs_extra[j] = layer_extra(
                     inps_extra[j].unsqueeze(0),
                     attention_mask=attention_mask_extra[j],
                     position_ids=position_ids_extra[j],
+                    cache_position=cache_position_extra,  # Fix for Llama 3.x RoPE
                 )[0].squeeze(0)
         inps, outs = outs, inps
         inps_extra, outs_extra = outs_extra, inps_extra
@@ -1342,10 +1371,16 @@ def prune_wanda_decouple_activation_norms(
                 )
 
             with torch.no_grad():
+                # Compute cache_position to match generation behavior
+                # This is critical for correct RoPE embeddings in Llama 3.x
+                seq_len = inps[j].shape[0]
+                cache_position = torch.arange(0, seq_len, device=device)
+
                 outs[j] = layer(
                     inps[j].unsqueeze(0),
                     attention_mask=attention_mask[j],
                     position_ids=position_ids[j],
+                    cache_position=cache_position,  # Fix for Llama 3.x RoPE
                 )[0]
 
             for h in handles:
@@ -1368,10 +1403,15 @@ def prune_wanda_decouple_activation_norms(
                 )
 
             with torch.no_grad():
+                # Compute cache_position to match generation behavior
+                seq_len_extra = inps_extra[j].shape[0]
+                cache_position_extra = torch.arange(0, seq_len_extra, device=device)
+
                 outs_extra[j] = layer_extra(
                     inps_extra[j].unsqueeze(0),
                     attention_mask=attention_mask_extra[j],
                     position_ids=position_ids_extra[j],
+                    cache_position=cache_position_extra,  # Fix for Llama 3.x RoPE
                 )[0]
 
             for h in handles:
@@ -1675,16 +1715,26 @@ def prune_wanda_decouple_activation_norms(
 
         for j in range(args.nsamples):
             with torch.no_grad():
+                # Compute cache_position to match generation behavior
+                seq_len = inps[j].shape[0]
+                cache_position = torch.arange(0, seq_len, device=device)
+
                 outs[j] = layer(
                     inps[j].unsqueeze(0),
                     attention_mask=attention_mask[j],
                     position_ids=position_ids[j],
+                    cache_position=cache_position,  # Fix for Llama 3.x RoPE
                 )[0].squeeze(0)
             with torch.no_grad():
+                # Compute cache_position to match generation behavior
+                seq_len_extra = inps_extra[j].shape[0]
+                cache_position_extra = torch.arange(0, seq_len_extra, device=device)
+
                 outs_extra[j] = layer_extra(
                     inps_extra[j].unsqueeze(0),
                     attention_mask=attention_mask_extra[j],
                     position_ids=position_ids_extra[j],
+                    cache_position=cache_position_extra,  # Fix for Llama 3.x RoPE
                 )[0].squeeze(0)
         inps, outs = outs, inps
         inps_extra, outs_extra = outs_extra, inps_extra
@@ -1953,10 +2003,15 @@ def prune_sparsegpt(args, model, tokenizer, dev, prune_n=0, prune_m=0):
             handles.append(subset[name].register_forward_hook(add_batch(name)))
 
         for j in range(args.nsamples):
+            # Compute cache_position to match generation behavior
+            seq_len = inps[j].shape[0]
+            cache_position = torch.arange(0, seq_len, device=dev)
+
             outs[j] = layer(
                 inps[j].unsqueeze(0),
                 attention_mask=attention_mask,
                 position_ids=position_ids,
+                cache_position=cache_position,  # Fix for Llama 3.x RoPE
             )[0]
         for h in handles:
             h.remove()
@@ -1975,10 +2030,15 @@ def prune_sparsegpt(args, model, tokenizer, dev, prune_n=0, prune_m=0):
             gpts[name].free()
 
         for j in range(args.nsamples):
+            # Compute cache_position to match generation behavior
+            seq_len = inps[j].shape[0]
+            cache_position = torch.arange(0, seq_len, device=dev)
+
             outs[j] = layer(
                 inps[j].unsqueeze(0),
                 attention_mask=attention_mask,
                 position_ids=position_ids,
+                cache_position=cache_position,  # Fix for Llama 3.x RoPE
             )[0]
 
         layers[i] = layer
@@ -1986,7 +2046,9 @@ def prune_sparsegpt(args, model, tokenizer, dev, prune_n=0, prune_m=0):
 
         inps, outs = outs, inps
 
-    model.config.use_cache = use_cache
+    # FIX: Keep use_cache=False after pruning to avoid KV cache issues
+    # The pruned model works correctly without KV cache but generates gibberish with it
+    model.config.use_cache = False
     torch.cuda.empty_cache()
 
 
@@ -2072,10 +2134,15 @@ def prune_ablate(args, model, tokenizer, dev, prune_n=0, prune_m=0):
             handles.append(subset[name].register_forward_hook(add_batch(name)))
 
         for j in range(args.nsamples):
+            # Compute cache_position to match generation behavior
+            seq_len = inps[j].shape[0]
+            cache_position = torch.arange(0, seq_len, device=dev)
+
             outs[j] = layer(
                 inps[j].unsqueeze(0),
                 attention_mask=attention_mask,
                 position_ids=position_ids,
+                cache_position=cache_position,  # Fix for Llama 3.x RoPE
             )[0]
         for h in handles:
             h.remove()
@@ -2107,10 +2174,15 @@ def prune_ablate(args, model, tokenizer, dev, prune_n=0, prune_m=0):
             gpts[name].free()
 
         for j in range(args.nsamples):
+            # Compute cache_position to match generation behavior
+            seq_len = inps[j].shape[0]
+            cache_position = torch.arange(0, seq_len, device=dev)
+
             outs[j] = layer(
                 inps[j].unsqueeze(0),
                 attention_mask=attention_mask,
                 position_ids=position_ids,
+                cache_position=cache_position,  # Fix for Llama 3.x RoPE
             )[0]
 
         layers[i] = layer
@@ -2118,7 +2190,9 @@ def prune_ablate(args, model, tokenizer, dev, prune_n=0, prune_m=0):
 
         inps, outs = outs, inps
 
-    model.config.use_cache = use_cache
+    # FIX: Keep use_cache=False after pruning to avoid KV cache issues
+    # The pruned model works correctly without KV cache but generates gibberish with it
+    model.config.use_cache = False
     torch.cuda.empty_cache()
 
 

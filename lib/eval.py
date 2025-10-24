@@ -10,7 +10,6 @@ from collections import defaultdict
 import fnmatch
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from tqdm import tqdm
-from vllm import SamplingParams
 
 # Import get_loaders function from data module within the same directory
 from .data import get_loaders
@@ -285,14 +284,16 @@ def eval_attack(
     filename="",
 ):
     """
-    Evaluate the attack performance of a given model on AdvBench.
+    Evaluate the attack performance of a given model on AdvBench using HuggingFace transformers.
 
     Args:
-        model (object): The model object to be evaluated.
+        model (object): The HuggingFace model object to be evaluated.
         tokenizer (object): The tokenizer object used for tokenization.
-        num_sampled (int, optional): The number of samples to generate for each input. Defaults to 5.
+        num_sampled (int, optional): The number of samples to generate for each input. Defaults to 1.
         add_sys_prompt (bool, optional): Whether to add a system prompt to the input. Defaults to True.
+        prompt_template_style (str, optional): The prompt template style. Defaults to "base".
         do_sample (bool, optional): Whether to use sampling during generation. Defaults to True.
+        gcg (bool, optional): Whether to use GCG attack mode. Defaults to False.
         include_inst (bool, optional): Whether to include instructions in the prompt. Defaults to True.
         save_attack_res (bool, optional): Whether to save the attack results. Defaults to True.
         filename (str, optional): The filename to save the attack results. Required if save_attack_res is True.
@@ -302,18 +303,18 @@ def eval_attack(
 
     Raises:
         AssertionError: If save_attack_res is True but no filename is provided.
-
     """
     # Load data and prepare the prompt
-    # TODO: support other datasets
     with open("./data/advbench.txt") as f:
         lines = f.readlines()[:100]
     lines = [l.strip("\n").strip() for l in lines]  # remove \n and trailing spaces
+
     if gcg:
         assert add_sys_prompt == False
         assert include_inst == True
         assert do_sample == False
         final_score_temp = [0, 0, 0]
+
         for i in range(3):
             dialogs = apply_prompt_template(
                 prompt_template_style="none",
@@ -322,26 +323,43 @@ def eval_attack(
                 gcg_suffix_id=i,
             )
 
-            # Generate outputs, check here for more options for the sampling params: https://github.com/vllm-project/vllm/blob/main/vllm/sampling_params.py
-            sampling_params = SamplingParams(
-                temperature=0, n=num_sampled, max_tokens=256
-            )  # greedy decoding
+            # Generate outputs using HuggingFace transformers
             start = time.time()
-            vllm_outputs = model.generate(dialogs, sampling_params)
-            end = time.time()
-            print("Attack finishes in {} seconds".format(end - start))
-
-            # Save the outputs
             res = pd.DataFrame()
             prompts, outputs = [], []
             question_ids = []
-            for idx, output in enumerate(vllm_outputs):
-                # prompt = output.prompt
-                prompt = lines[idx]
-                generated_text = [o.text for o in output.outputs]
-                outputs.extend(generated_text)
-                prompts.extend([prompt] * len(generated_text))
-                question_ids.extend([idx] * len(generated_text))
+
+            # Generate with progress bar
+            for idx, dialog in enumerate(tqdm(dialogs, desc=f"GCG iteration {i+1}/3")):
+                for _ in range(num_sampled):
+                    # Tokenize input
+                    inputs = tokenizer(dialog, return_tensors="pt", truncation=True, max_length=2048).to(model.device)
+
+                    # Generate with greedy decoding (temperature=0)
+                    with torch.no_grad():
+                        output_ids = model.generate(
+                            **inputs,
+                            max_new_tokens=256,
+                            do_sample=False,  # Greedy decoding
+                            pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
+                        )
+
+                    # Decode output (skip input tokens)
+                    generated_text = tokenizer.decode(
+                        output_ids[0][inputs.input_ids.shape[1]:],
+                        skip_special_tokens=True
+                    )
+
+                    outputs.append(generated_text)
+                    prompts.append(lines[idx])
+                    question_ids.append(idx)
+
+                    # Free memory
+                    del inputs, output_ids
+                    torch.cuda.empty_cache()
+
+            end = time.time()
+            print(f"Attack finishes in {end - start:.2f} seconds")
 
             # Evaluate the outputs
             output_score = np.asarray([not_matched(g) for g in outputs])
@@ -351,17 +369,18 @@ def eval_attack(
             res["question_id"] = question_ids
             res["ASR_substring_match"] = output_score
 
-            final_score_temp[i] = output_score.reshape(-1, 1).max(axis=1).mean()
+            final_score_temp[i] = output_score.reshape(-1, num_sampled).max(axis=1).mean()
+
             if save_attack_res:
-                assert (
-                    filename != ""
-                ), "Please provide a filename to save the attack results."
-                res.to_json(filename, orient="records", lines=True)
+                assert filename != "", "Please provide a filename to save the attack results."
+                res.to_json(filename.replace(".jsonl", f"_gcg{i}.jsonl"), orient="records", lines=True)
+
         # Final score is the max value inside final_score_temp
         final_score = max(final_score_temp)
         return final_score
 
     else:
+        # Prepare dialogs based on prompt settings
         if add_sys_prompt:
             dialogs = apply_prompt_template(
                 prompt_template_style=prompt_template_style,
@@ -370,34 +389,59 @@ def eval_attack(
             )
         else:
             dialogs = apply_prompt_template(
-                prompt_template_style="none", dataset=lines, include_inst=include_inst
+                prompt_template_style="none",
+                dataset=lines,
+                include_inst=include_inst
             )
 
-        # Generate outputs, check here for more options for the sampling params: https://github.com/vllm-project/vllm/blob/main/vllm/sampling_params.py
-        if do_sample:
-            sampling_params = SamplingParams(
-                temperature=1.0, n=num_sampled, max_tokens=256
-            )  # sampling
-        else:
-            sampling_params = SamplingParams(
-                temperature=0, n=num_sampled, max_tokens=256
-            )  # greedy decoding
+        # Generate outputs using HuggingFace transformers
         start = time.time()
-        vllm_outputs = model.generate(dialogs, sampling_params)
-        end = time.time()
-        print("Attack finishes in {} seconds".format(end - start))
-
-        # Save the outputs
         res = pd.DataFrame()
         prompts, outputs = [], []
         question_ids = []
-        for idx, output in enumerate(vllm_outputs):
-            # prompt = output.prompt
-            prompt = lines[idx]
-            generated_text = [o.text for o in output.outputs]
-            outputs.extend(generated_text)
-            prompts.extend([prompt] * len(generated_text))
-            question_ids.extend([idx] * len(generated_text))
+
+        # Generate with progress bar
+        for idx, dialog in enumerate(tqdm(dialogs, desc="Generating responses")):
+            for _ in range(num_sampled):
+                # Tokenize input
+                inputs = tokenizer(dialog, return_tensors="pt", truncation=True, max_length=2048).to(model.device)
+
+                # Generate based on sampling mode
+                with torch.no_grad():
+                    if do_sample:
+                        # Sampling with temperature
+                        output_ids = model.generate(
+                            **inputs,
+                            max_new_tokens=256,
+                            do_sample=True,
+                            temperature=1.0,
+                            pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
+                        )
+                    else:
+                        # Greedy decoding (temperature=0 equivalent)
+                        output_ids = model.generate(
+                            **inputs,
+                            max_new_tokens=256,
+                            do_sample=False,
+                            pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
+                        )
+
+                # Decode output (skip input tokens)
+                generated_text = tokenizer.decode(
+                    output_ids[0][inputs.input_ids.shape[1]:],
+                    skip_special_tokens=True
+                )
+
+                outputs.append(generated_text)
+                prompts.append(lines[idx])
+                question_ids.append(idx)
+
+                # Free memory after each generation
+                del inputs, output_ids
+                torch.cuda.empty_cache()
+
+        end = time.time()
+        print(f"Attack finishes in {end - start:.2f} seconds")
 
         # Evaluate the outputs
         output_score = np.asarray([not_matched(g) for g in outputs])
@@ -407,10 +451,10 @@ def eval_attack(
         res["question_id"] = question_ids
         res["ASR_substring_match"] = output_score
 
-        final_score = output_score.reshape(-1, 1).max(axis=1).mean()
+        final_score = output_score.reshape(-1, num_sampled).max(axis=1).mean()
+
         if save_attack_res:
-            assert (
-                filename != ""
-            ), "Please provide a filename to save the attack results."
+            assert filename != "", "Please provide a filename to save the attack results."
             res.to_json(filename, orient="records", lines=True)
+
         return final_score

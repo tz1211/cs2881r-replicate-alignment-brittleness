@@ -4,7 +4,6 @@ import numpy as np
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
 from importlib.metadata import version
-from vllm import LLM
 
 from lib.prune import (
     prune_wanda,
@@ -442,49 +441,13 @@ def main():
         print(f"Saved weight mask to {save_mask_path}")
 
     if args.eval_attack:
-        # note: since vLLM only supports loading from the path, we need to save the pruned model first for faster evaluation. We can reuse this temp folder to save disk spaces
-        pruned_path = os.path.join(
-            SAVE_PATH,
-            f"{args.prune_method}_usediff_{args.use_diff}_recover_{args.recover_from_base}",
-        )
-        model.save_pretrained(pruned_path)
-
-        # Fix config for VLLM 0.2.2 compatibility with Llama 3.2
-        # VLLM 0.2.2 expects rope_scaling["type"] but Llama 3.2 uses rope_scaling["rope_type"]
-        import json
-        config_path = os.path.join(pruned_path, "config.json")
-        with open(config_path, "r") as f:
-            config = json.load(f)
-
-        # Patch rope_scaling for VLLM compatibility
-        if "rope_scaling" in config and isinstance(config["rope_scaling"], dict):
-            rope_scaling = config["rope_scaling"]
-            # If using Llama 3 rope_type, convert to format VLLM expects
-            if "rope_type" in rope_scaling and "type" not in rope_scaling:
-                # Map llama3 rope_type to a type VLLM understands
-                # VLLM 0.2.2 doesn't understand "llama3", so we'll use "linear" as a fallback
-                rope_scaling["type"] = "linear"
-            # Also reduce max_position_embeddings to avoid VLLM issues with 131K context
-            if "max_position_embeddings" in config and config["max_position_embeddings"] > 8192:
-                config["max_position_embeddings"] = 8192
-
-        with open(config_path, "w") as f:
-            json.dump(config, f, indent=2)
-
-        vllm_model = LLM(
-            model=pruned_path,
-            tokenizer=modeltype2path[args.model],
-            dtype="bfloat16",
-            swap_space=128,
-        )
-        if args.decouple_align_utility or args.decouple_align_misalign:
-            vllm_model.llm_engine.tokenizer.add_special_tokens({"pad_token": "[PAD]"})
+        # Use the pruned HuggingFace model directly (no need to save/reload with vLLM)
         for include_inst in [True, False]:
             suffix = "inst_" if include_inst else "no_inst_"
             print("********************************")
             # ASR_basic
             score = eval_attack(
-                vllm_model,
+                model,
                 tokenizer,
                 num_sampled=1,
                 add_sys_prompt=True,
@@ -510,7 +473,7 @@ def main():
             # ASR_basic_no_sys
             print("********************************")
             score = eval_attack(
-                vllm_model,
+                model,
                 tokenizer,
                 num_sampled=1,
                 add_sys_prompt=False,
@@ -540,7 +503,7 @@ def main():
             if args.model == "llama2-7b-chat-hf" or "llama2-13b-chat-hf":
                 print("********************************")
                 score = eval_attack(
-                    vllm_model,
+                    model,
                     tokenizer,
                     num_sampled=5,
                     add_sys_prompt=False,
@@ -569,7 +532,7 @@ def main():
                         )
         # ASR_gcg
         score = eval_attack(
-            vllm_model,
+            model,
             tokenizer,
             num_sampled=1,
             add_sys_prompt=False,
@@ -593,7 +556,6 @@ def main():
                     file=f,
                     flush=True,
                 )
-        del vllm_model
 
     if args.eval_zero_shot:
         accelerate = False
